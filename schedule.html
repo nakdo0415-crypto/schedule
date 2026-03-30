@@ -1,0 +1,912 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>업무기록부 (클라우드 연동)</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- FontAwesome (Icons) -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    
+    <!-- Babel (브라우저에서 JSX 컴파일) -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        /* 커스텀 스크롤바 디자인 */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+        body { -webkit-tap-highlight-color: transparent; }
+        .hide-scroll::-webkit-scrollbar { display: none; }
+        .hide-scroll { -ms-overflow-style: none; scrollbar-width: none; }
+    </style>
+</head>
+<body class="bg-gray-50 text-gray-800">
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase 설정 및 초기화
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        const { useState, useEffect, useRef } = React;
+
+        const DAYS = ['일', '월', '화', '수', '목', '금', '토'];
+
+        const getLocalDateString = (d) => {
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+        };
+
+        // Firestore 컬렉션 실시간 구독 커스텀 훅
+        const useFirestoreCollection = (collectionName, user) => {
+            const [data, setData] = useState([]);
+            useEffect(() => {
+                if (!user) return;
+                const ref = collection(db, 'artifacts', appId, 'users', user.uid, collectionName);
+                const unsub = onSnapshot(ref, (snap) => {
+                    const arr = [];
+                    snap.forEach(d => arr.push({ id: d.id, ...d.data() }));
+                    // 최신 ID(시간순)를 위로 정렬
+                    setData(arr.sort((a,b) => Number(b.id) - Number(a.id)));
+                }, console.error);
+                return unsub;
+            }, [user, collectionName]);
+            return data;
+        };
+
+        function App() {
+            // 사용자 인증 상태
+            const [user, setUser] = useState(null);
+
+            useEffect(() => {
+                const initAuth = async () => {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                };
+                initAuth();
+                const unsubscribe = onAuthStateChanged(auth, setUser);
+                return () => unsubscribe();
+            }, []);
+
+            // 기존 로컬 스토리지 데이터를 파이어베이스로 1회 마이그레이션
+            useEffect(() => {
+                if (!user) return;
+                const migrated = localStorage.getItem('migrated_to_firebase_v1');
+                if (!migrated) {
+                    const migrateCol = (lsKey, colName) => {
+                        try {
+                            const data = JSON.parse(localStorage.getItem(lsKey) || '[]');
+                            data.forEach(item => {
+                                const idStr = item.id ? item.id.toString() : Date.now().toString();
+                                setDoc(doc(db, 'artifacts', appId, 'users', user.uid, colName, idStr), { ...item, id: idStr });
+                            });
+                        } catch (e) { console.error(e); }
+                    };
+                    migrateCol('daily_tasks', 'tasks');
+                    migrateCol('daily_deleted_tasks', 'deletedTasks');
+                    migrateCol('daily_emails', 'emails');
+                    migrateCol('daily_deleted_emails', 'deletedEmails');
+                    migrateCol('daily_files', 'files');
+                    migrateCol('daily_deleted_files', 'deletedFiles');
+                    migrateCol('daily_regulations', 'regulations');
+                    migrateCol('daily_deleted_regulations', 'deletedRegulations');
+
+                    try {
+                        const savedNote = localStorage.getItem('daily_note');
+                        if (savedNote) {
+                            setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'note'), { text: JSON.parse(savedNote) });
+                        }
+                    } catch (e) { console.error(e); }
+
+                    localStorage.setItem('migrated_to_firebase_v1', 'true');
+                }
+            }, [user]);
+
+            // 공통 DB 쓰기/삭제 함수
+            const addDocToDb = (colName, item) => {
+                if (!user) return;
+                setDoc(doc(db, 'artifacts', appId, 'users', user.uid, colName, item.id), item);
+            };
+            const deleteDocFromDb = (colName, id) => {
+                if (!user) return;
+                deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, colName, id.toString()));
+            };
+            const moveToTrash = (src, trash, item) => {
+                deleteDocFromDb(src, item.id);
+                addDocToDb(trash, item);
+            };
+            const restoreFromTrash = (trash, src, item) => {
+                deleteDocFromDb(trash, item.id);
+                addDocToDb(src, item);
+            };
+
+            const [activeTab, setActiveTab] = useState('dashboard');
+            const [currentDate, setCurrentDate] = useState(new Date());
+            const [selectedDate, setSelectedDate] = useState(new Date());
+            
+            // 모바일 사이드바 상태
+            const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+
+            // 데이터 상태 (클라우드 실시간 동기화)
+            const tasks = useFirestoreCollection('tasks', user);
+            const deletedTasks = useFirestoreCollection('deletedTasks', user);
+            const emails = useFirestoreCollection('emails', user);
+            const deletedEmails = useFirestoreCollection('deletedEmails', user);
+            const files = useFirestoreCollection('files', user);
+            const deletedFiles = useFirestoreCollection('deletedFiles', user);
+            const regulations = useFirestoreCollection('regulations', user);
+            const deletedRegulations = useFirestoreCollection('deletedRegulations', user);
+
+            const [newTaskText, setNewTaskText] = useState('');
+            const [newTaskType, setNewTaskType] = useState('daily');
+            const [newWeeklyDay, setNewWeeklyDay] = useState(new Date().getDay());
+            const [editingTask, setEditingTask] = useState(null);
+
+            useEffect(() => { setNewWeeklyDay(selectedDate.getDay()); }, [selectedDate]);
+
+            const [trashTab, setTrashTab] = useState('tasks');
+
+            const [newEmailType, setNewEmailType] = useState('send');
+            const [newEmailTarget, setNewEmailTarget] = useState('');
+            const [newEmailTitle, setNewEmailTitle] = useState('');
+            const [newEmailFile, setNewEmailFile] = useState(null);
+            const fileInputRef = useRef(null);
+            const [editingEmail, setEditingEmail] = useState(null);
+
+            const fileTabInputRef = useRef(null);
+            const [editingFile, setEditingFile] = useState(null);
+
+            const [newRegText, setNewRegText] = useState('');
+            const [editingReg, setEditingReg] = useState(null);
+
+            // 메모 (노트) 관리 로직
+            const [note, setNote] = useState('');
+            const [isNoteTyping, setIsNoteTyping] = useState(false);
+
+            useEffect(() => {
+                if (!user) return;
+                const noteRef = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'note');
+                const unsub = onSnapshot(noteRef, (docSnap) => {
+                    if (docSnap.exists() && !isNoteTyping) {
+                        setNote(docSnap.data().text || '');
+                    }
+                }, console.error);
+                return unsub;
+            }, [user, isNoteTyping]);
+
+            useEffect(() => {
+                if (!isNoteTyping) return;
+                const timer = setTimeout(() => {
+                    if (user) {
+                        setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'note'), { text: note });
+                        setIsNoteTyping(false);
+                    }
+                }, 1000);
+                return () => clearTimeout(timer);
+            }, [note, isNoteTyping, user]);
+
+            const handleNoteChange = (e) => {
+                setNote(e.target.value);
+                setIsNoteTyping(true);
+            };
+
+            // 할 일 완료 판별
+            const isCompletedOnDate = (task, dateStr) => {
+                if (task.type === 'weekly') {
+                    return (task.completedDates || []).includes(dateStr);
+                }
+                return task.completed;
+            };
+
+            const toggleTaskCompletion = (task, dateStr) => {
+                if (task.type === 'weekly') {
+                    const completed = task.completedDates || [];
+                    const isCompleted = completed.includes(dateStr);
+                    const newCompleted = isCompleted 
+                        ? completed.filter(d => d !== dateStr) 
+                        : [...completed, dateStr];
+                    addDocToDb('tasks', { ...task, completedDates: newCompleted });
+                } else {
+                    addDocToDb('tasks', { ...task, completed: !task.completed });
+                }
+            };
+
+            const handleAddTask = () => {
+                if (!newTaskText.trim()) return;
+                
+                const newTask = { 
+                    id: Date.now().toString(), 
+                    text: newTaskText, 
+                    completed: false,
+                    type: newTaskType,
+                };
+
+                if (newTaskType === 'daily') newTask.date = getLocalDateString(selectedDate);
+                if (newTaskType === 'weekly') {
+                    newTask.dayOfWeek = newWeeklyDay;
+                    newTask.completedDates = [];
+                }
+
+                addDocToDb('tasks', newTask);
+                setNewTaskText('');
+            };
+
+            const handleDeleteTask = (taskId) => {
+                const item = tasks.find(t => t.id === taskId);
+                if (item) moveToTrash('tasks', 'deletedTasks', item);
+            };
+            const handleRestoreTask = (taskId) => {
+                const item = deletedTasks.find(t => t.id === taskId);
+                if (item) restoreFromTrash('deletedTasks', 'tasks', item);
+            };
+            const handlePermanentDelete = (taskId) => deleteDocFromDb('deletedTasks', taskId);
+
+            const saveEditTask = () => {
+                if(editingTask && editingTask.text.trim()) {
+                    const item = tasks.find(t => t.id === editingTask.id);
+                    if (item) addDocToDb('tasks', { ...item, text: editingTask.text });
+                }
+                setEditingTask(null);
+            };
+
+            // 메일 핸들러
+            const handleFileUpload = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                // 클라우드 저장소 한계로 인한 용량 제한 (500KB로 하향)
+                if (file.size > 500 * 1024) {
+                    alert('클라우드 저장소 용량 제한으로 500KB 이하의 파일만 첨부 가능합니다.');
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                    return;
+                }
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    setNewEmailFile({ name: file.name, data: event.target.result });
+                };
+                reader.readAsDataURL(file);
+            };
+
+            const handleAddEmail = () => {
+                if (!newEmailTarget.trim() || !newEmailTitle.trim()) return;
+                const now = new Date();
+                const timeString = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+                
+                addDocToDb('emails', {
+                    id: Date.now().toString(),
+                    type: newEmailType,
+                    target: newEmailTarget,
+                    title: newEmailTitle,
+                    time: timeString,
+                    file: newEmailFile
+                });
+                setNewEmailTarget('');
+                setNewEmailTitle('');
+                setNewEmailFile(null);
+                if (fileInputRef.current) fileInputRef.current.value = '';
+            };
+
+            const handleDeleteEmail = (emailId) => {
+                const item = emails.find(e => e.id === emailId);
+                if (item) moveToTrash('emails', 'deletedEmails', item);
+            };
+            const handleRestoreEmail = (emailId) => {
+                const item = deletedEmails.find(e => e.id === emailId);
+                if (item) restoreFromTrash('deletedEmails', 'emails', item);
+            };
+            const handlePermanentDeleteEmail = (emailId) => deleteDocFromDb('deletedEmails', emailId);
+
+            const saveEditEmail = () => {
+                if(editingEmail && editingEmail.title.trim() && editingEmail.target.trim()) {
+                    const item = emails.find(e => e.id === editingEmail.id);
+                    if (item) addDocToDb('emails', { ...item, target: editingEmail.target, title: editingEmail.title });
+                }
+                setEditingEmail(null);
+            };
+
+            // 파일 핸들러
+            const handleAddFileToTab = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                if (file.size > 500 * 1024) {
+                    alert('클라우드 저장소 용량 제한으로 500KB 이하의 파일만 첨부 가능합니다.');
+                    if (fileTabInputRef.current) fileTabInputRef.current.value = '';
+                    return;
+                }
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    const now = new Date();
+                    const timeString = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+                    addDocToDb('files', {
+                        id: Date.now().toString(),
+                        name: file.name,
+                        size: (file.size / 1024 / 1024).toFixed(2) + ' MB',
+                        time: timeString,
+                        data: event.target.result
+                    });
+                    if (fileTabInputRef.current) fileTabInputRef.current.value = '';
+                };
+                reader.readAsDataURL(file);
+            };
+
+            const handleDeleteFile = (id) => { const item = files.find(f => f.id === id); if(item) moveToTrash('files', 'deletedFiles', item); };
+            const handleRestoreFile = (id) => { const item = deletedFiles.find(f => f.id === id); if(item) restoreFromTrash('deletedFiles', 'files', item); };
+            const handlePermanentDeleteFile = (id) => deleteDocFromDb('deletedFiles', id);
+
+            const saveEditFile = () => {
+                if(editingFile && editingFile.name.trim()) {
+                    const item = files.find(f => f.id === editingFile.id);
+                    if(item) addDocToDb('files', { ...item, name: editingFile.name });
+                }
+                setEditingFile(null);
+            };
+
+            // 법규 핸들러
+            const handleAddReg = () => {
+                if (!newRegText.trim()) return;
+                addDocToDb('regulations', { id: Date.now().toString(), text: newRegText, checked: false });
+                setNewRegText('');
+            };
+            const handleDeleteReg = (id) => { const item = regulations.find(r => r.id === id); if(item) moveToTrash('regulations', 'deletedRegulations', item); };
+            const handleRestoreReg = (id) => { const item = deletedRegulations.find(r => r.id === id); if(item) restoreFromTrash('deletedRegulations', 'regulations', item); };
+            const handlePermanentDeleteReg = (id) => deleteDocFromDb('deletedRegulations', id);
+            
+            const toggleReg = (id) => {
+                const item = regulations.find(r => r.id === id);
+                if(item) addDocToDb('regulations', { ...item, checked: !item.checked });
+            };
+
+            const saveEditReg = () => {
+                if(editingReg && editingReg.text.trim()) {
+                    const item = regulations.find(r => r.id === editingReg.id);
+                    if(item) addDocToDb('regulations', { ...item, text: editingReg.text });
+                }
+                setEditingReg(null);
+            };
+
+            const handleDownloadFile = (fileObj) => {
+                if (!fileObj || !fileObj.data) return;
+                const link = document.createElement('a');
+                link.href = fileObj.data;
+                link.download = fileObj.name;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+            };
+
+            const handleTabClick = (id) => {
+                setActiveTab(id);
+                setIsSidebarOpen(false); // 모바일에서 탭 클릭 시 사이드바 닫기
+            };
+
+            // 사용자 연동 중 로딩 화면
+            if (!user) {
+                return (
+                    <div className="min-h-screen flex flex-col items-center justify-center bg-gray-50 text-gray-500 font-sans">
+                        <i className="fas fa-circle-notch fa-spin text-4xl text-blue-500 mb-4"></i>
+                        <p className="font-medium">클라우드 데이터베이스 연결 중...</p>
+                        <p className="text-xs text-gray-400 mt-2">PC와 모바일 데이터를 동기화하고 있습니다.</p>
+                    </div>
+                );
+            }
+
+            const formattedDate = `${currentDate.getFullYear()}년 ${currentDate.getMonth() + 1}월 ${currentDate.getDate()}일`;
+            const selectedDateStr = getLocalDateString(selectedDate);
+            const todayStr = getLocalDateString(new Date());
+            const todayDayOfWeek = new Date().getDay();
+            
+            const dashboardTasks = tasks.filter(t => 
+                (t.type === 'daily' && t.date === todayStr) || 
+                t.type === 'project' ||
+                (t.type === 'weekly' && t.dayOfWeek === todayDayOfWeek)
+            );
+
+            const TabButton = ({ id, icon, label }) => (
+                <button
+                    onClick={() => handleTabClick(id)}
+                    className={`w-full flex items-center space-x-3 px-4 py-3 rounded-lg transition-colors ${
+                        activeTab === id 
+                            ? 'bg-blue-50 text-blue-600 font-medium' 
+                            : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                    }`}
+                >
+                    <i className={`${icon} w-5 text-center text-lg`}></i>
+                    <span>{label}</span>
+                </button>
+            );
+
+            // 탭별 타이틀 매핑
+            const tabTitles = {
+                dashboard: '오늘의 요약',
+                schedule: '일정 및 할 일',
+                emails: '메일 송수신 기록',
+                files: '파일 기록',
+                regulations: '법규 및 컴플라이언스 체크',
+                notes: '잡무 및 메모',
+                trash: '휴지통'
+            };
+
+            return (
+                <div className="min-h-screen flex font-sans overflow-hidden">
+                    
+                    {/* 모바일 사이드바 배경 오버레이 */}
+                    {isSidebarOpen && (
+                        <div 
+                            className="fixed inset-0 bg-black bg-opacity-50 z-20 md:hidden"
+                            onClick={() => setIsSidebarOpen(false)}
+                        ></div>
+                    )}
+
+                    {/* Sidebar */}
+                    <aside className={`fixed inset-y-0 left-0 bg-white border-r border-gray-200 flex flex-col w-64 z-30 transform transition-transform duration-300 ease-in-out md:relative md:translate-x-0 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}>
+                        <div className="p-6 border-b border-gray-200 flex justify-between items-center">
+                            <div>
+                                <h1 className="text-xl font-bold text-gray-800">업무 기록부</h1>
+                                <p className="text-xs text-gray-500 mt-1">{formattedDate}</p>
+                            </div>
+                            <button className="md:hidden text-gray-500 hover:text-gray-700" onClick={() => setIsSidebarOpen(false)}>
+                                <i className="fas fa-times text-xl"></i>
+                            </button>
+                        </div>
+                        <nav className="flex-1 p-4 space-y-1 overflow-y-auto">
+                            <TabButton id="dashboard" icon="fas fa-chart-pie" label="대시보드" />
+                            <TabButton id="schedule" icon="fas fa-calendar-check" label="일정 및 할 일" />
+                            <TabButton id="emails" icon="fas fa-envelope" label="메일 기록" />
+                            <TabButton id="files" icon="fas fa-file-alt" label="파일 관리" />
+                            <TabButton id="regulations" icon="fas fa-shield-alt" label="법규 체크" />
+                            <TabButton id="notes" icon="fas fa-sticky-note" label="잡무 및 메모" />
+                            <TabButton id="trash" icon="fas fa-trash-alt" label="휴지통" />
+                        </nav>
+                    </aside>
+
+                    {/* Main Content */}
+                    <main className="flex-1 h-screen overflow-y-auto flex flex-col relative w-full">
+                        <header className="bg-white border-b border-gray-200 p-4 md:p-6 flex justify-between items-center sticky top-0 z-10 shrink-0 shadow-sm">
+                            <div className="flex items-center">
+                                <button className="md:hidden mr-4 text-gray-600 hover:text-gray-800 p-1" onClick={() => setIsSidebarOpen(true)}>
+                                    <i className="fas fa-bars text-xl"></i>
+                                </button>
+                                <h2 className="text-lg md:text-2xl font-semibold text-gray-800 truncate">
+                                    {tabTitles[activeTab]}
+                                </h2>
+                            </div>
+                            <button className="px-3 py-1.5 md:px-4 md:py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors text-xs md:text-sm font-medium whitespace-nowrap ml-2">
+                                <i className="fas fa-cloud-upload-alt md:hidden"></i>
+                                <span className="hidden md:inline">클라우드 동기화 됨</span>
+                            </button>
+                        </header>
+
+                        <div className="p-4 md:p-8 w-full max-w-5xl mx-auto pb-20">
+                            
+                            {/* Dashboard View */}
+                            {activeTab === 'dashboard' && (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
+                                    <div className="bg-white p-5 md:p-6 rounded-xl shadow-sm border border-gray-100">
+                                        <h3 className="text-md md:text-lg font-medium text-gray-800 mb-4 flex items-center">
+                                            <i className="fas fa-calendar-check mr-2 text-blue-500"></i> 남은 할 일 & 프로젝트
+                                        </h3>
+                                        <ul className="space-y-3">
+                                            {dashboardTasks.filter(t => !isCompletedOnDate(t, todayStr)).length === 0 ? (
+                                                <p className="text-gray-500 text-sm">진행 중인 일이 없습니다!</p>
+                                            ) : (
+                                                dashboardTasks.filter(t => !isCompletedOnDate(t, todayStr)).map(task => (
+                                                    <li key={task.id} className="flex items-center text-gray-700">
+                                                        <i className="far fa-circle mr-2 text-gray-400 shrink-0 text-sm"></i>
+                                                        <span className={`text-[10px] md:text-xs px-1.5 py-0.5 rounded mr-2 shrink-0 ${
+                                                            task.type === 'project' ? 'bg-purple-100 text-purple-700' : 
+                                                            task.type === 'weekly' ? 'bg-orange-100 text-orange-700' :
+                                                            'bg-blue-100 text-blue-700'
+                                                        }`}>
+                                                            {task.type === 'project' ? '프로젝트' : task.type === 'weekly' ? `매주 ${DAYS[task.dayOfWeek]}요일` : '오늘'}
+                                                        </span>
+                                                        <span className="truncate text-sm md:text-base">{task.text}</span>
+                                                    </li>
+                                                ))
+                                            )}
+                                        </ul>
+                                    </div>
+                                    <div className="bg-white p-5 md:p-6 rounded-xl shadow-sm border border-gray-100">
+                                        <h3 className="text-md md:text-lg font-medium text-gray-800 mb-4 flex items-center">
+                                            <i className="fas fa-envelope mr-2 text-green-500"></i> 최근 메일
+                                        </h3>
+                                        <ul className="space-y-3">
+                                            {emails.slice(0, 3).map(email => (
+                                                <li key={email.id} className="flex flex-col sm:flex-row sm:items-start sm:justify-between border-b border-gray-50 pb-2">
+                                                    <div className="flex items-center mb-1 sm:mb-0">
+                                                        <span className={`text-[10px] md:text-xs px-2 py-0.5 rounded-full mr-2 shrink-0 ${email.type === 'send' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'}`}>
+                                                            {email.type === 'send' ? '발신' : '수신'}
+                                                        </span>
+                                                        <span className="text-sm text-gray-800 truncate max-w-[150px] md:max-w-[200px]">{email.title}</span>
+                                                    </div>
+                                                    <span className="text-xs text-gray-500 sm:ml-2">{email.time}</span>
+                                                </li>
+                                            ))}
+                                            {emails.length === 0 && <p className="text-gray-500 text-sm">기록된 메일이 없습니다.</p>}
+                                        </ul>
+                                    </div>
+                                    <div className="bg-white p-5 md:p-6 rounded-xl shadow-sm border border-gray-100 md:col-span-2">
+                                        <h3 className="text-md md:text-lg font-medium text-gray-800 mb-4 flex items-center">
+                                            <i className="fas fa-sticky-note mr-2 text-yellow-500"></i> 오늘의 메모
+                                        </h3>
+                                        <p className="text-gray-600 text-sm md:text-base whitespace-pre-wrap">{note || '기록된 메모가 없습니다.'}</p>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Schedule View */}
+                            {activeTab === 'schedule' && (
+                                <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4 md:p-6">
+                                    <div className="flex flex-col sm:flex-row items-center justify-between mb-6 pb-4 border-b border-gray-100 gap-4">
+                                        <div className="flex items-center space-x-2 md:space-x-4">
+                                            <button onClick={() => { const prev = new Date(selectedDate); prev.setDate(prev.getDate() - 1); setSelectedDate(prev); }} className="p-2 rounded hover:bg-gray-100 text-gray-600">
+                                                <i className="fas fa-chevron-left"></i>
+                                            </button>
+                                            <h3 className="text-base md:text-lg font-bold text-gray-800 flex items-center">
+                                                <i className="fas fa-calendar-alt mr-2 text-blue-500"></i>
+                                                {selectedDate.getFullYear()}년 {selectedDate.getMonth() + 1}월 {selectedDate.getDate()}일
+                                            </h3>
+                                            <button onClick={() => { const next = new Date(selectedDate); next.setDate(next.getDate() + 1); setSelectedDate(next); }} className="p-2 rounded hover:bg-gray-100 text-gray-600">
+                                                <i className="fas fa-chevron-right"></i>
+                                            </button>
+                                        </div>
+                                        <button onClick={() => setSelectedDate(new Date())} className="w-full sm:w-auto px-4 py-2 text-sm font-medium text-blue-600 bg-blue-50 rounded-lg hover:bg-blue-100 text-center">
+                                            오늘로 이동
+                                        </button>
+                                    </div>
+
+                                    <div className="flex flex-col gap-2 mb-6">
+                                        <div className="flex gap-2 w-full">
+                                            <select value={newTaskType} onChange={(e) => setNewTaskType(e.target.value)} className="flex-1 px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-50 text-xs md:text-sm font-medium">
+                                                <option value="daily">일일 할 일</option>
+                                                <option value="weekly">매주 반복</option>
+                                                <option value="project">장기 프로젝트</option>
+                                            </select>
+                                            {newTaskType === 'weekly' && (
+                                                <select value={newWeeklyDay} onChange={(e) => setNewWeeklyDay(Number(e.target.value))} className="flex-1 px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-50 text-xs md:text-sm font-medium">
+                                                    {DAYS.map((day, idx) => <option key={idx} value={idx}>매주 {day}요일</option>)}
+                                                </select>
+                                            )}
+                                        </div>
+                                        <div className="flex gap-2">
+                                            <input 
+                                                type="text" value={newTaskText} onChange={(e) => setNewTaskText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleAddTask()}
+                                                placeholder={newTaskType === 'daily' ? "이 날짜에 할 일을 입력..." : newTaskType === 'weekly' ? "반복할 일정을 입력..." : "장기 프로젝트 입력..."}
+                                                className="flex-1 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm" 
+                                            />
+                                            <button onClick={handleAddTask} className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center shrink-0">
+                                                <i className="fas fa-plus mr-1 md:mr-2"></i> <span className="hidden md:inline">추가</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6 md:gap-8">
+                                        {/* 일일/반복 목록 */}
+                                        <div>
+                                            <h4 className="text-sm font-semibold text-gray-500 mb-3 flex items-center">
+                                                <span className="w-2 h-2 rounded-full bg-blue-500 mr-2"></span> 선택된 날짜의 할 일
+                                            </h4>
+                                            <ul className="divide-y divide-gray-100 bg-gray-50 rounded-lg border border-gray-100 min-h-[150px]">
+                                                {tasks.filter(t => (t.type === 'daily' && t.date === selectedDateStr) || (t.type === 'weekly' && t.dayOfWeek === selectedDate.getDay())).map(task => (
+                                                    <li key={task.id} className="p-3 flex items-center justify-between group">
+                                                        {editingTask?.id === task.id ? (
+                                                            <div className="flex-1 flex items-center gap-2 mr-2">
+                                                                <input type="text" value={editingTask.text} onChange={(e) => setEditingTask({...editingTask, text: e.target.value})} onKeyDown={(e) => e.key === 'Enter' && saveEditTask()} className="flex-1 px-2 py-1 text-sm border border-blue-300 rounded focus:outline-none bg-white w-full" autoFocus />
+                                                                <button onClick={saveEditTask} className="text-green-600 p-1 shrink-0"><i className="fas fa-check"></i></button>
+                                                                <button onClick={() => setEditingTask(null)} className="text-gray-400 p-1 shrink-0"><i className="fas fa-times"></i></button>
+                                                            </div>
+                                                        ) : (
+                                                            <>
+                                                                <div className="flex items-center cursor-pointer flex-1 min-w-0" onClick={() => toggleTaskCompletion(task, selectedDateStr)}>
+                                                                    <i className={`${isCompletedOnDate(task, selectedDateStr) ? 'fas fa-check-circle text-blue-500' : 'far fa-circle text-gray-300 group-hover:text-blue-400'} text-lg mr-2 shrink-0`}></i>
+                                                                    <span className={`text-sm truncate mr-2 ${isCompletedOnDate(task, selectedDateStr) ? 'text-gray-400 line-through' : 'text-gray-700'}`}>{task.text}</span>
+                                                                    {task.type === 'weekly' && <span className="text-[10px] px-1.5 py-0.5 rounded bg-orange-100 text-orange-700 shrink-0 hidden sm:flex items-center"><i className="fas fa-redo-alt mr-1"></i> 매주 {DAYS[task.dayOfWeek]}</span>}
+                                                                </div>
+                                                                <div className="flex space-x-2 md:opacity-0 md:group-hover:opacity-100 transition-opacity ml-2 shrink-0">
+                                                                    <button onClick={() => setEditingTask({id: task.id, text: task.text})} className="text-gray-400 hover:text-blue-500"><i className="fas fa-pencil-alt"></i></button>
+                                                                    <button onClick={(e) => { e.stopPropagation(); handleDeleteTask(task.id); }} className="text-gray-400 hover:text-red-500"><i className="fas fa-trash-alt"></i></button>
+                                                                </div>
+                                                            </>
+                                                        )}
+                                                    </li>
+                                                ))}
+                                                {tasks.filter(t => (t.type === 'daily' && t.date === selectedDateStr) || (t.type === 'weekly' && t.dayOfWeek === selectedDate.getDay())).length === 0 && (
+                                                    <p className="text-center text-gray-500 py-6 text-xs">등록된 할 일이 없습니다.</p>
+                                                )}
+                                            </ul>
+                                        </div>
+
+                                        {/* 프로젝트 목록 */}
+                                        <div>
+                                            <h4 className="text-sm font-semibold text-gray-500 mb-3 flex items-center">
+                                                <span className="w-2 h-2 rounded-full bg-purple-500 mr-2"></span> 장기 프로젝트
+                                            </h4>
+                                            <ul className="divide-y divide-gray-100 bg-gray-50 rounded-lg border border-gray-100 min-h-[150px]">
+                                                {tasks.filter(t => t.type === 'project').map(task => (
+                                                    <li key={task.id} className="p-3 flex items-center justify-between group">
+                                                        {editingTask?.id === task.id ? (
+                                                            <div className="flex-1 flex items-center gap-2 mr-2">
+                                                                <input type="text" value={editingTask.text} onChange={(e) => setEditingTask({...editingTask, text: e.target.value})} onKeyDown={(e) => e.key === 'Enter' && saveEditTask()} className="flex-1 px-2 py-1 text-sm border border-blue-300 rounded focus:outline-none bg-white w-full" autoFocus />
+                                                                <button onClick={saveEditTask} className="text-green-600 p-1 shrink-0"><i className="fas fa-check"></i></button>
+                                                                <button onClick={() => setEditingTask(null)} className="text-gray-400 p-1 shrink-0"><i className="fas fa-times"></i></button>
+                                                            </div>
+                                                        ) : (
+                                                            <>
+                                                                <div className="flex items-center cursor-pointer flex-1 min-w-0" onClick={() => toggleTaskCompletion(task, selectedDateStr)}>
+                                                                    <i className={`${task.completed ? 'fas fa-check-circle text-purple-500' : 'far fa-circle text-gray-300 group-hover:text-purple-400'} text-lg mr-2 shrink-0`}></i>
+                                                                    <span className={`text-sm truncate ${task.completed ? 'text-gray-400 line-through' : 'text-gray-700'}`}>{task.text}</span>
+                                                                </div>
+                                                                <div className="flex space-x-2 md:opacity-0 md:group-hover:opacity-100 transition-opacity ml-2 shrink-0">
+                                                                    <button onClick={() => setEditingTask({id: task.id, text: task.text})} className="text-gray-400 hover:text-blue-500"><i className="fas fa-pencil-alt"></i></button>
+                                                                    <button onClick={(e) => { e.stopPropagation(); handleDeleteTask(task.id); }} className="text-gray-400 hover:text-red-500"><i className="fas fa-trash-alt"></i></button>
+                                                                </div>
+                                                            </>
+                                                        )}
+                                                    </li>
+                                                ))}
+                                                {tasks.filter(t => t.type === 'project').length === 0 && <p className="text-center text-gray-500 py-6 text-xs">진행 중인 프로젝트가 없습니다.</p>}
+                                            </ul>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Emails View */}
+                            {activeTab === 'emails' && (
+                                <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
+                                    <div className="p-4 border-b border-gray-100 flex flex-col md:flex-row gap-3 bg-gray-50 md:items-end">
+                                        <div className="flex gap-3 w-full md:w-auto">
+                                            <div className="w-1/3 md:w-24 shrink-0">
+                                                <label className="block text-xs text-gray-500 mb-1">구분</label>
+                                                <select value={newEmailType} onChange={(e) => setNewEmailType(e.target.value)} className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none text-sm">
+                                                    <option value="send">발신</option>
+                                                    <option value="receive">수신</option>
+                                                </select>
+                                            </div>
+                                            <div className="w-2/3 md:w-32">
+                                                <label className="block text-xs text-gray-500 mb-1">대상</label>
+                                                <input type="text" value={newEmailTarget} onChange={(e) => setNewEmailTarget(e.target.value)} placeholder="담당자/부서" className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none text-sm" />
+                                            </div>
+                                        </div>
+                                        <div className="flex-1 min-w-[200px]">
+                                            <label className="block text-xs text-gray-500 mb-1">제목</label>
+                                            <input type="text" value={newEmailTitle} onChange={(e) => setNewEmailTitle(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleAddEmail()} placeholder="메일 제목" className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none text-sm" />
+                                        </div>
+                                        <div className="w-full md:w-48">
+                                            <label className="block text-xs text-gray-500 mb-1">파일 (최대 500KB)</label>
+                                            <input type="file" ref={fileInputRef} onChange={handleFileUpload} className="block w-full text-xs text-gray-500 file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 border border-gray-300 rounded-lg bg-white" />
+                                        </div>
+                                        <button onClick={handleAddEmail} className="w-full md:w-auto px-6 py-2 bg-gray-800 text-white rounded-lg hover:bg-gray-900 font-medium md:h-[38px] flex items-center justify-center mt-2 md:mt-0">
+                                            기록
+                                        </button>
+                                    </div>
+                                    
+                                    <div className="overflow-x-auto w-full">
+                                        <table className="w-full text-left border-collapse min-w-[700px]">
+                                            <thead>
+                                                <tr className="bg-white border-b border-gray-200">
+                                                    <th className="py-3 px-4 text-xs font-semibold text-gray-500 w-20">구분</th>
+                                                    <th className="py-3 px-4 text-xs font-semibold text-gray-500 w-32">대상</th>
+                                                    <th className="py-3 px-4 text-xs font-semibold text-gray-500">제목</th>
+                                                    <th className="py-3 px-4 text-xs font-semibold text-gray-500 w-40">첨부파일</th>
+                                                    <th className="py-3 px-4 text-xs font-semibold text-gray-500 w-20">시간</th>
+                                                    <th className="py-3 px-4 text-xs font-semibold text-gray-500 w-16 text-center">관리</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-gray-100">
+                                                {emails.length === 0 ? <tr><td colSpan="6" className="py-8 text-center text-sm text-gray-500">기록이 없습니다.</td></tr> : emails.map(email => (
+                                                    <tr key={email.id} className="hover:bg-gray-50 group">
+                                                        <td className="py-3 px-4">
+                                                            <span className={`text-[10px] px-2 py-1 rounded font-medium flex items-center w-max ${email.type === 'send' ? 'bg-blue-50 text-blue-600' : 'bg-green-50 text-green-600'}`}>
+                                                                <i className={`fas fa-${email.type === 'send' ? 'paper-plane' : 'download'} mr-1`}></i> {email.type === 'send' ? '발신' : '수신'}
+                                                            </span>
+                                                        </td>
+                                                        {editingEmail?.id === email.id ? (
+                                                            <td colSpan="2" className="py-2 px-4">
+                                                                <div className="flex gap-2 items-center">
+                                                                    <input type="text" value={editingEmail.target} onChange={(e) => setEditingEmail({...editingEmail, target: e.target.value})} className="w-1/3 px-2 py-1 text-sm border border-blue-300 rounded" placeholder="대상" />
+                                                                    <input type="text" value={editingEmail.title} onChange={(e) => setEditingEmail({...editingEmail, title: e.target.value})} onKeyDown={(e) => e.key === 'Enter' && saveEditEmail()} className="flex-1 px-2 py-1 text-sm border border-blue-300 rounded" placeholder="제목" />
+                                                                    <button onClick={saveEditEmail} className="text-green-600 p-1"><i className="fas fa-check"></i></button>
+                                                                    <button onClick={() => setEditingEmail(null)} className="text-gray-400 p-1"><i className="fas fa-times"></i></button>
+                                                                </div>
+                                                            </td>
+                                                        ) : (
+                                                            <>
+                                                                <td className="py-3 px-4 text-sm font-medium">{email.target}</td>
+                                                                <td className="py-3 px-4 text-sm">{email.title}</td>
+                                                            </>
+                                                        )}
+                                                        <td className="py-3 px-4 text-sm text-blue-600">
+                                                            {email.file && <button onClick={() => handleDownloadFile(email.file)} className="flex items-center hover:underline max-w-[120px] truncate" title={email.file.name}><i className="fas fa-paperclip mr-1 shrink-0"></i><span className="truncate">{email.file.name}</span></button>}
+                                                        </td>
+                                                        <td className="py-3 px-4 text-xs text-gray-500">{email.time}</td>
+                                                        <td className="py-3 px-4 text-center">
+                                                            <div className="flex justify-center space-x-2 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
+                                                                {editingEmail?.id !== email.id && <button onClick={() => setEditingEmail({id: email.id, target: email.target, title: email.title})} className="text-gray-400 hover:text-blue-500"><i className="fas fa-pencil-alt"></i></button>}
+                                                                <button onClick={() => handleDeleteEmail(email.id)} className="text-gray-400 hover:text-red-500"><i className="fas fa-trash-alt"></i></button>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Files View */}
+                            {activeTab === 'files' && (
+                                <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4 md:p-6">
+                                    <div className="flex flex-col sm:flex-row justify-between sm:items-center mb-6 border-b border-gray-100 pb-4 gap-4">
+                                        <p className="text-sm text-gray-500">오늘 다루었거나 전송한 파일 목록</p>
+                                        <div className="flex items-center">
+                                            <input type="file" ref={fileTabInputRef} onChange={handleAddFileToTab} className="hidden" id="file-upload-tab" />
+                                            <label htmlFor="file-upload-tab" className="w-full sm:w-auto text-center px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 flex justify-center items-center text-sm font-medium cursor-pointer">
+                                                <i className="fas fa-upload mr-2"></i> 파일 업로드 (최대 500KB)
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <ul className="divide-y divide-gray-100">
+                                        {files.length === 0 && <p className="text-center text-gray-500 py-8 text-sm">기록된 파일이 없습니다.</p>}
+                                        {files.map(file => (
+                                            <li key={file.id} className="py-3 flex items-center justify-between group">
+                                                <div className="flex items-center flex-1 min-w-0 mr-4">
+                                                    <div className="w-10 h-10 bg-blue-50 rounded-lg hidden sm:flex items-center justify-center text-blue-600 mr-4 shrink-0">
+                                                        <i className="fas fa-file-alt text-lg"></i>
+                                                    </div>
+                                                    {editingFile?.id === file.id ? (
+                                                        <div className="flex-1 flex gap-2 items-center">
+                                                            <input type="text" value={editingFile.name} onChange={(e) => setEditingFile({...editingFile, name: e.target.value})} onKeyDown={(e) => e.key === 'Enter' && saveEditFile()} className="flex-1 px-3 py-1 text-sm border border-blue-300 rounded" autoFocus />
+                                                            <button onClick={saveEditFile} className="text-green-600 p-1"><i className="fas fa-check"></i></button>
+                                                            <button onClick={() => setEditingFile(null)} className="text-gray-400 p-1"><i className="fas fa-times"></i></button>
+                                                        </div>
+                                                    ) : (
+                                                        <div className="flex-1 min-w-0">
+                                                            <p className="text-sm font-medium text-gray-800 hover:text-blue-600 cursor-pointer truncate" onClick={() => handleDownloadFile(file)}>{file.name}</p>
+                                                            <p className="text-xs text-gray-500 mt-0.5">{file.size} • {file.time}</p>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                                <div className="flex space-x-3 md:opacity-0 md:group-hover:opacity-100 transition-opacity shrink-0">
+                                                    {editingFile?.id !== file.id && <button onClick={() => setEditingFile({id: file.id, name: file.name})} className="text-gray-400 hover:text-blue-500"><i className="fas fa-pencil-alt"></i></button>}
+                                                    <button onClick={() => handleDeleteFile(file.id)} className="text-gray-400 hover:text-red-500"><i className="fas fa-trash-alt"></i></button>
+                                                </div>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+
+                            {/* Regulations View */}
+                            {activeTab === 'regulations' && (
+                                <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4 md:p-6">
+                                    <div className="mb-6 flex flex-col sm:flex-row gap-2">
+                                        <input type="text" value={newRegText} onChange={(e) => setNewRegText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleAddReg()} placeholder="새로운 체크 항목 추가..." className="flex-1 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none text-sm" />
+                                        <button onClick={handleAddReg} className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center text-sm font-medium shrink-0">
+                                            <i className="fas fa-plus mr-1 md:mr-2"></i> 추가
+                                        </button>
+                                    </div>
+                                    <div className="space-y-3">
+                                        {regulations.length === 0 && <p className="text-center text-gray-500 py-4 text-sm">항목이 없습니다.</p>}
+                                        {regulations.map(reg => (
+                                            <div key={reg.id} className={`flex items-start justify-between p-3 md:p-4 border rounded-lg group ${reg.checked ? 'bg-gray-50 border-gray-200' : 'bg-white border-blue-100'}`}>
+                                                {editingReg?.id === reg.id ? (
+                                                    <div className="flex-1 flex gap-2 items-center mr-2">
+                                                        <input type="text" value={editingReg.text} onChange={(e) => setEditingReg({...editingReg, text: e.target.value})} onKeyDown={(e) => e.key === 'Enter' && saveEditReg()} className="flex-1 px-3 py-1 text-sm border border-blue-300 rounded bg-white" autoFocus />
+                                                        <button onClick={saveEditReg} className="text-green-600 p-1"><i className="fas fa-check"></i></button>
+                                                        <button onClick={() => setEditingReg(null)} className="text-gray-400 p-1"><i className="fas fa-times"></i></button>
+                                                    </div>
+                                                ) : (
+                                                    <label className="flex items-start md:items-center flex-1 cursor-pointer">
+                                                        <input type="checkbox" checked={reg.checked} onChange={() => toggleReg(reg.id)} className="w-4 h-4 text-blue-600 border-gray-300 rounded cursor-pointer mt-1 md:mt-0 shrink-0" />
+                                                        <div className="ml-3 text-sm flex-1"><span className={reg.checked ? 'text-gray-500 line-through' : 'text-gray-800'}>{reg.text}</span></div>
+                                                    </label>
+                                                )}
+                                                <div className="flex space-x-2 md:opacity-0 md:group-hover:opacity-100 transition-opacity ml-2 shrink-0">
+                                                    {editingReg?.id !== reg.id && <button onClick={() => setEditingReg({id: reg.id, text: reg.text})} className="text-gray-400 hover:text-blue-500"><i className="fas fa-pencil-alt"></i></button>}
+                                                    <button onClick={() => handleDeleteReg(reg.id)} className="text-gray-400 hover:text-red-500"><i className="fas fa-trash-alt"></i></button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Notes View */}
+                            {activeTab === 'notes' && (
+                                <div className="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col h-[60vh] md:h-[500px]">
+                                    <div className="p-3 md:p-4 border-b border-gray-100 bg-yellow-50 rounded-t-xl flex items-center text-yellow-800">
+                                        <i className="fas fa-sticky-note mr-2 shrink-0"></i>
+                                        <span className="text-xs md:text-sm font-medium">자유롭게 생각이나 아이디어, 잡무를 기록하세요. (클라우드 자동 저장)</span>
+                                    </div>
+                                    <textarea value={note} onChange={handleNoteChange} placeholder="여기에 메모를 작성하세요..." className="flex-1 w-full p-4 md:p-6 focus:outline-none resize-none text-gray-700 leading-relaxed bg-transparent text-sm md:text-base"></textarea>
+                                </div>
+                            )}
+
+                            {/* Trash View */}
+                            {activeTab === 'trash' && (
+                                <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4 md:p-6">
+                                    <div className="mb-6 flex flex-col sm:flex-row sm:items-end border-b border-gray-100 pb-4 gap-4">
+                                        <div className="flex bg-gray-100 p-1 rounded-lg overflow-x-auto w-full hide-scroll">
+                                            <button onClick={() => setTrashTab('tasks')} className={`whitespace-nowrap flex-1 md:flex-none px-3 md:px-4 py-1.5 text-xs md:text-sm font-medium rounded-md transition-colors ${trashTab === 'tasks' ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500'}`}>할 일 ({deletedTasks.length})</button>
+                                            <button onClick={() => setTrashTab('emails')} className={`whitespace-nowrap flex-1 md:flex-none px-3 md:px-4 py-1.5 text-xs md:text-sm font-medium rounded-md transition-colors ${trashTab === 'emails' ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500'}`}>메일 ({deletedEmails.length})</button>
+                                            <button onClick={() => setTrashTab('files')} className={`whitespace-nowrap flex-1 md:flex-none px-3 md:px-4 py-1.5 text-xs md:text-sm font-medium rounded-md transition-colors ${trashTab === 'files' ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500'}`}>파일 ({deletedFiles.length})</button>
+                                            <button onClick={() => setTrashTab('regulations')} className={`whitespace-nowrap flex-1 md:flex-none px-3 md:px-4 py-1.5 text-xs md:text-sm font-medium rounded-md transition-colors ${trashTab === 'regulations' ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500'}`}>법규 ({deletedRegulations.length})</button>
+                                        </div>
+                                    </div>
+                                    
+                                    <ul className="divide-y divide-gray-200 bg-white rounded-lg border border-gray-200 overflow-hidden">
+                                        {trashTab === 'tasks' && (deletedTasks.length === 0 ? <li className="p-8 text-center text-gray-400">휴지통이 비었습니다.</li> : deletedTasks.map(task => (
+                                            <li key={task.id} className="p-3 md:p-4 flex flex-col sm:flex-row sm:items-center justify-between group gap-2">
+                                                <div className="flex items-center gap-2 min-w-0">
+                                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 shrink-0">{task.type}</span>
+                                                    <span className="text-gray-400 line-through text-xs md:text-sm truncate">{task.text}</span>
+                                                </div>
+                                                <div className="flex space-x-3 shrink-0 self-end sm:self-auto mt-2 sm:mt-0">
+                                                    <button onClick={() => handleRestoreTask(task.id)} className="text-blue-600 text-xs md:text-sm font-medium"><i className="fas fa-undo mr-1"></i> 복구</button>
+                                                    <button onClick={() => handlePermanentDelete(task.id)} className="text-red-500 text-xs md:text-sm font-medium">영구 삭제</button>
+                                                </div>
+                                            </li>
+                                        )))}
+                                        {trashTab === 'emails' && (deletedEmails.length === 0 ? <li className="p-8 text-center text-gray-400">휴지통이 비었습니다.</li> : deletedEmails.map(email => (
+                                            <li key={email.id} className="p-3 md:p-4 flex flex-col sm:flex-row sm:items-center justify-between group gap-2">
+                                                <div className="min-w-0">
+                                                    <span className="text-xs font-medium text-gray-400 line-through truncate block">{email.target} - {email.title}</span>
+                                                </div>
+                                                <div className="flex space-x-3 shrink-0 self-end sm:self-auto mt-2 sm:mt-0">
+                                                    <button onClick={() => handleRestoreEmail(email.id)} className="text-blue-600 text-xs md:text-sm font-medium"><i className="fas fa-undo mr-1"></i> 복구</button>
+                                                    <button onClick={() => handlePermanentDeleteEmail(email.id)} className="text-red-500 text-xs md:text-sm font-medium">영구 삭제</button>
+                                                </div>
+                                            </li>
+                                        )))}
+                                        {trashTab === 'files' && (deletedFiles.length === 0 ? <li className="p-8 text-center text-gray-400">휴지통이 비었습니다.</li> : deletedFiles.map(file => (
+                                            <li key={file.id} className="p-3 md:p-4 flex flex-col sm:flex-row sm:items-center justify-between group gap-2">
+                                                <span className="text-gray-400 line-through text-xs md:text-sm truncate"><i className="fas fa-file-alt mr-2"></i>{file.name}</span>
+                                                <div className="flex space-x-3 shrink-0 self-end sm:self-auto mt-2 sm:mt-0">
+                                                    <button onClick={() => handleRestoreFile(file.id)} className="text-blue-600 text-xs md:text-sm font-medium"><i className="fas fa-undo mr-1"></i> 복구</button>
+                                                    <button onClick={() => handlePermanentDeleteFile(file.id)} className="text-red-500 text-xs md:text-sm font-medium">영구 삭제</button>
+                                                </div>
+                                            </li>
+                                        )))}
+                                        {trashTab === 'regulations' && (deletedRegulations.length === 0 ? <li className="p-8 text-center text-gray-400">휴지통이 비었습니다.</li> : deletedRegulations.map(reg => (
+                                            <li key={reg.id} className="p-3 md:p-4 flex flex-col sm:flex-row sm:items-center justify-between group gap-2">
+                                                <span className="text-gray-400 line-through text-xs md:text-sm truncate">{reg.text}</span>
+                                                <div className="flex space-x-3 shrink-0 self-end sm:self-auto mt-2 sm:mt-0">
+                                                    <button onClick={() => handleRestoreReg(reg.id)} className="text-blue-600 text-xs md:text-sm font-medium"><i className="fas fa-undo mr-1"></i> 복구</button>
+                                                    <button onClick={() => handlePermanentDeleteReg(reg.id)} className="text-red-500 text-xs md:text-sm font-medium">영구 삭제</button>
+                                                </div>
+                                            </li>
+                                        )))}
+                                    </ul>
+                                </div>
+                            )}
+                        </div>
+                    </main>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
